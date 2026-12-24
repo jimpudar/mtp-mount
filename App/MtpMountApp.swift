@@ -128,7 +128,7 @@ private struct MenuBarLabel: View {
         Image(systemName: controller.needsAttention ? "cable.connector.slash" : "cable.connector")
             .accessibilityLabel(controller.needsAttention
                 ? "MtpMount — attention needed"
-                : "MtpMount — \(connected) device\(connected == 1 ? "" : "s") connected")
+                : "MtpMount — \(connected) location\(connected == 1 ? "" : "s") connected")
             .task {
                 while !Task.isCancelled {
                     await controller.refresh()
@@ -336,7 +336,7 @@ private struct ProblemNotice: View {
     }
 }
 
-/// One device: a device-class icon, its name/state, and Show in Finder.
+/// One storage area, with its own Show in Finder action.
 private struct DeviceRowView: View {
     @EnvironmentObject var controller: DomainController
     let row: DeviceRow
@@ -350,6 +350,7 @@ private struct DeviceRowView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(row.name).fontWeight(.medium)
+                    .fixedSize(horizontal: false, vertical: true)
                 if !compact {
                     Text(row.connected ? "Connected" : "Not connected")
                         .font(.callout).foregroundStyle(.secondary)

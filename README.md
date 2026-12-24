@@ -42,8 +42,12 @@ Copy files on and off the device, and create, rename, move and delete files
 and folders. Changes made on the device while it's connected show up in Finder
 within a few seconds.
 
-- Several devices can be connected at once; each gets its own location.
-- A device's location is removed on unplug and comes back on reconnect.
+- If a device reports several storage areas, Finder shows them side by side
+  as **Phone — Internal Storage** and **Phone — SD Card**, for example.
+  Open either location in Finder or choose **Show in Finder** beside it in
+  MtpMount. Both stay connected, so you can copy files between them.
+- You can connect several devices at once. Unplugging a device removes its
+  locations until you reconnect it.
 - Cameras are left to Photos and Image Capture: a device whose storage is all
   camera file system (DCF) is released right away.
 - No in-place edits (MTP has no partial writes): copy the file to your Mac,
@@ -95,10 +99,13 @@ uncached). Downloads stream the object (`GetObject`/`GetPartialObject`) into a
 file descriptor the extension passes over XPC; uploads do the reverse with
 `SendObject`. Progress and cancellation travel as `NSProgress`.
 
-Each attached device gets its own File Provider domain, keyed by its USB serial
-and named after the device. The helper watches USB hotplug via IOKit, opens
-every MTP device, and adds a domain when one appears (or launches the app in the
-background with `--sync-domains` if the system won't let the helper do it).
+Each storage area gets a File Provider domain. Devices with one area keep
+their device name and USB serial key. For devices with several areas, the
+helper adds the storage label to the name and the MTP storage ID to the key.
+All areas on a device share one USB session, with requests processed in order.
+The helper watches USB hotplug via IOKit and storage changes via MTP. It adds
+and removes domains as needed, launching the app in the background with
+`--sync-domains` if the system won't let the helper do it.
 
 MTP object handles are only valid within one USB session, so a domain's sync
 anchor is the device serial, a session id, and a position in a journal of the

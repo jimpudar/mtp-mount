@@ -47,6 +47,7 @@ final class FakeDevice: MtpDevice {
     let info: RawDeviceInfo
     let name: String
     let serial: String?
+    var storages = [MtpStorage(id: 1, name: "Internal Storage")]
 
     /// When false, the "USB link" is dead: ping and every call fail as transport errors.
     var alive = true
@@ -71,18 +72,18 @@ final class FakeDevice: MtpDevice {
     var key: String { DeviceKey.make(serial: serial, vendor: info.vendor, product: info.product) }
 
     @discardableResult
-    func add(_ name: String, parent: UInt32 = 0, folder: Bool = false, size: UInt64 = 0) -> UInt32 {
+    func add(_ name: String, storageID: UInt32 = 1, parent: UInt32 = 0, folder: Bool = false, size: UInt64 = 0) -> UInt32 {
         let id = nextID
         nextID += 1
-        objects[id] = MtpEntry(id: id, parentID: parent, storageID: 1, name: name,
+        objects[id] = MtpEntry(id: id, parentID: parent, storageID: storageID, name: name,
                                size: size, isFolder: folder, modified: 1_700_000_000)
         return id
     }
 
     /// Simulate a change made on the device itself.
     @discardableResult
-    func addOnDevice(_ name: String, parent: UInt32 = 0) -> UInt32 {
-        let id = add(name, parent: parent)
+    func addOnDevice(_ name: String, storageID: UInt32 = 1, parent: UInt32 = 0) -> UInt32 {
+        let id = add(name, storageID: storageID, parent: parent)
         pendingEvents.append(.objectAdded(id))
         return id
     }
@@ -113,9 +114,9 @@ final class FakeDevice: MtpDevice {
         return pendingEvents
     }
 
-    func list(parent: UInt32) throws -> [MtpEntry] {
+    func list(storageID: UInt32, parent: UInt32) throws -> [MtpEntry] {
         try check()
-        return objects.values.filter { $0.parentID == parent }.sorted { $0.id < $1.id }
+        return objects.values.filter { $0.storageID == storageID && $0.parentID == parent }.sorted { $0.id < $1.id }
     }
 
     func metadata(id: UInt32) throws -> MtpEntry? {
@@ -123,22 +124,21 @@ final class FakeDevice: MtpDevice {
         return objects[id]
     }
 
-    func download(id: UInt32, toFileDescriptor fd: Int32, progress: TransferProgress?) throws {
+    func download(_ entry: MtpEntry, toFileDescriptor fd: Int32, progress: TransferProgress?) throws {
         try check()
-        guard let entry = objects[id] else { throw MtpError(.noSuchObject, "missing") }
         _ = progress?(entry.size, entry.size)
     }
 
-    func upload(fromFileDescriptor fd: Int32, parent: UInt32, name: String, size: UInt64,
+    func upload(fromFileDescriptor fd: Int32, storageID: UInt32, parent: UInt32, name: String, size: UInt64,
                 progress: TransferProgress?) throws -> UInt32 {
         try check()
         if let progress, !progress(size / 2, size) { throw MtpError(.cancelled, "cancelled") }
-        return add(name, parent: parent, size: size)
+        return add(name, storageID: storageID, parent: parent, size: size)
     }
 
-    func createFolder(name: String, parent: UInt32) throws -> UInt32 {
+    func createFolder(name: String, storageID: UInt32, parent: UInt32) throws -> UInt32 {
         try check()
-        return add(name, parent: parent, folder: true)
+        return add(name, storageID: storageID, parent: parent, folder: true)
     }
 
     func delete(id: UInt32) throws {
@@ -156,10 +156,11 @@ final class FakeDevice: MtpDevice {
         objects[id]?.name = newName
     }
 
-    func move(id: UInt32, toParent parent: UInt32) throws {
+    func move(id: UInt32, storageID: UInt32, toParent parent: UInt32) throws {
         try check()
         guard supportsMove else { throw MtpError(.unsupported, "no MoveObject") }
         guard objects[id] != nil else { throw MtpError(.noSuchObject, "missing") }
         objects[id]?.parentID = parent
+        objects[id]?.storageID = storageID
     }
 }

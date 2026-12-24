@@ -26,6 +26,8 @@ final class SimulatedMTPDevice: PTPTransport {
         manufacturer: "Sim", model: "SimPhone", serialNumber: "SIM1")
     var friendlyName = "Sim Phone"
     var storages: [UInt32: PTPStorageInfo] = [0x0001_0001: PTPStorageInfo(description: "Internal")]
+    var unavailableStorages: Set<UInt32> = []
+    var ignoresStorageFilter = false
     /// Send a zero-length packet after transfers that end on a packet boundary.
     var sendsZeroLengthPackets = true
     /// Report this object's 32-bit size as 0xFFFFFFFF (a ≥ 4 GiB file).
@@ -49,10 +51,11 @@ final class SimulatedMTPDevice: PTPTransport {
     }
 
     @discardableResult
-    func add(_ name: String, parent: UInt32 = PTP.all, folder: Bool = false, data: Data = Data()) -> UInt32 {
+    func add(_ name: String, storage: UInt32 = 0x0001_0001, parent: UInt32 = PTP.all,
+             folder: Bool = false, data: Data = Data()) -> UInt32 {
         let handle = nextHandle
         nextHandle += 1
-        objects[handle] = Object(storage: 0x0001_0001, parent: parent, name: name,
+        objects[handle] = Object(storage: storage, parent: parent, name: name,
                                  format: folder ? PTP.Format.association : PTP.Format.undefined, data: data)
         return handle
     }
@@ -164,12 +167,15 @@ final class SimulatedMTPDevice: PTPTransport {
             send(data: w.data, for: c)
             respond(PTP.Response.ok, to: c)
         case PTP.Op.getStorageInfo:
+            if unavailableStorages.contains(p[0]) { return respond(PTP.Response.storeNotAvailable, to: c) }
             guard let storage = storages[p[0]] else { return respond(PTP.Response.invalidStorageID, to: c) }
             send(data: storage.encoded(), for: c)
             respond(PTP.Response.ok, to: c)
         case PTP.Op.getObjectHandles:
-            let parent = p[2] == PTP.all ? PTP.all : p[2]
-            let handles = objects.filter { $0.value.parent == parent }.keys.sorted()
+            guard storages[p[0]] != nil else { return respond(PTP.Response.invalidStorageID, to: c) }
+            let handles = objects.filter {
+                $0.value.parent == p[2] && (ignoresStorageFilter || $0.value.storage == p[0])
+            }.keys.sorted()
             var w = PTPWriter()
             w.u32(UInt32(handles.count))
             handles.forEach { w.u32($0) }
@@ -195,6 +201,8 @@ final class SimulatedMTPDevice: PTPTransport {
             respond(PTP.Response.ok, to: c)
         case PTP.Op.moveObject:
             guard objects[p[0]] != nil else { return respond(PTP.Response.invalidObjectHandle, to: c) }
+            guard storages[p[1]] != nil else { return respond(PTP.Response.invalidStorageID, to: c) }
+            objects[p[0]]?.storage = p[1]
             objects[p[0]]?.parent = p[2] == 0 ? PTP.all : p[2]
             respond(PTP.Response.ok, to: c)
         case PTP.Op.setObjectPropValue:
@@ -206,10 +214,14 @@ final class SimulatedMTPDevice: PTPTransport {
             guard let dataOut, let info = try? PTPObjectInfo(decoding: dataOut) else {
                 return respond(PTP.Response.generalError, to: c)
             }
-            guard p[1] == PTP.all || objects[p[1]]?.format == PTP.Format.association else {
+            guard storages[p[0]] != nil, info.storageID == p[0] else {
+                return respond(PTP.Response.invalidStorageID, to: c)
+            }
+            let parent = objects[p[1]]
+            guard p[1] == PTP.all || (parent?.format == PTP.Format.association && parent?.storage == p[0]) else {
                 return respond(PTP.Response.invalidParentObject, to: c)
             }
-            let handle = add(info.filename, parent: p[1], folder: info.isFolder)
+            let handle = add(info.filename, storage: p[0], parent: p[1], folder: info.isFolder)
             if !info.isFolder { announced = (handle, UInt64(info.compressedSize)) }
             respond(PTP.Response.ok, to: c, [p[0], p[1], handle])
         case PTP.Op.sendObjectPropList:
@@ -217,7 +229,7 @@ final class SimulatedMTPDevice: PTPTransport {
             var r = PTPReader(dataOut)
             _ = try? r.u32(); _ = try? r.u32(); _ = try? r.u16(); _ = try? r.u16()
             let name = (try? r.string()) ?? ""
-            let handle = add(name, parent: p[1])
+            let handle = add(name, storage: p[0], parent: p[1])
             let size = UInt64(p[3]) << 32 | UInt64(p[4])
             announced = (handle, size)
             hugeObjects[handle] = size

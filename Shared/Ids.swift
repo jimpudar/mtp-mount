@@ -2,9 +2,8 @@
 import Foundation
 import FileProvider
 
-/// File Provider domains: one per MTP device, identified by its `DeviceKey`
-/// and named after the device (the name shown in Finder's sidebar and used
-/// for its ~/Library/CloudStorage folder).
+/// Each storage area has a File Provider domain. Its display name appears
+/// in Finder's sidebar and is used for its ~/Library/CloudStorage folder.
 enum FP {
     /// Domains created by earlier versions (one shared location), removed on launch.
     static let legacyDomainIdentifiers: Set<String> = ["GarminEdge", "MtpDevice"]
@@ -13,7 +12,7 @@ enum FP {
         NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(rawValue: key), displayName: name)
     }
 
-    /// The device a domain belongs to, or nil for a domain that isn't per-device.
+    /// The location key used to route requests to the device and storage area.
     static func deviceKey(of domain: NSFileProviderDomain) -> String? {
         DeviceKey.isDeviceKey(domain.identifier.rawValue) ? domain.identifier.rawValue : nil
     }

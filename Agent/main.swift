@@ -24,8 +24,8 @@ final class ListenerDelegate: NSObject, NSXPCListenerDelegate {
 
 // MARK: - File Provider domains
 
-/// Keeps each device's File Provider domain in step with the agent: creates
-/// the domain of a newly seen device and signals it when its contents may
+/// Keeps each storage area's File Provider domain in step with the agent. Creates
+/// the domain of a newly seen area and signals it when its contents may
 /// have changed. Creating a domain from this helper may be refused by the
 /// system; then the app is launched in the background to do it.
 enum Domains {
@@ -34,12 +34,12 @@ enum Domains {
     static func handle(_ change: AgentService.DeviceChange) {
         switch change {
         case .opened(let status):
-            log.info("device opened: \(status.name, privacy: .public) (\(status.key, privacy: .public))")
+            log.info("storage opened: \(status.name, privacy: .public) (\(status.key, privacy: .public))")
             ensureDomain(status)
         case .changed(let status):
             signal(status.key)
         case .lost(let key, let error):
-            log.info("device lost: \(key, privacy: .public) (\(error.rawValue)); removing its Finder location")
+            log.info("storage lost: \(key, privacy: .public) (\(error.rawValue)); removing its Finder location")
             removeDomain(key)
         }
     }

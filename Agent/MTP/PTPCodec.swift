@@ -267,15 +267,17 @@ struct PTPStorageInfo: Equatable {
     var maxCapacity: UInt64
     var freeSpace: UInt64
     var description: String
+    var volumeLabel: String
 
     init(storageType: UInt16 = 3, filesystemType: UInt16 = 2, accessCapability: UInt16 = 0,
-         maxCapacity: UInt64 = 0, freeSpace: UInt64 = 0, description: String = "") {
+         maxCapacity: UInt64 = 0, freeSpace: UInt64 = 0, description: String = "", volumeLabel: String = "") {
         self.storageType = storageType
         self.filesystemType = filesystemType
         self.accessCapability = accessCapability
         self.maxCapacity = maxCapacity
         self.freeSpace = freeSpace
         self.description = description
+        self.volumeLabel = volumeLabel
     }
 
     init(decoding data: Data) throws {
@@ -287,13 +289,14 @@ struct PTPStorageInfo: Equatable {
         freeSpace = try r.u64()
         _ = try r.u32()                 // FreeSpaceInObjects
         description = (try? r.string()) ?? ""
+        volumeLabel = (try? r.string()) ?? ""
     }
 
     func encoded() -> Data {
         var w = PTPWriter()
         w.u16(storageType); w.u16(filesystemType); w.u16(accessCapability)
         w.u64(maxCapacity); w.u64(freeSpace); w.u32(PTP.all)
-        w.string(description); w.string("")
+        w.string(description); w.string(volumeLabel)
         return w.data
     }
 }

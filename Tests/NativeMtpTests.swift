@@ -57,6 +57,8 @@ final class PTPCodecTests: XCTestCase {
 }
 
 final class NativeMtpDeviceTests: XCTestCase {
+    private let internalID: UInt32 = 0x0001_0001
+    private let cardID: UInt32 = 0x0002_0001
     private var sim: SimulatedMTPDevice!
 
     override func setUp() {
@@ -78,6 +80,7 @@ final class NativeMtpDeviceTests: XCTestCase {
         XCTAssertTrue(sim.sessionOpen)
         XCTAssertEqual(device.deviceName(), "Sim Phone")
         XCTAssertEqual(device.serialNumber(), "SIM1")
+        XCTAssertEqual(device.storages, [MtpStorage(id: internalID, name: "Internal")])
         XCTAssertNoThrow(try device.ping())
     }
 
@@ -103,16 +106,58 @@ final class NativeMtpDeviceTests: XCTestCase {
         XCTAssertThrowsError(try open()) { XCTAssertEqual(($0 as? MtpError)?.kind, .deviceBusy) }
     }
 
+    func testTwoStorageAreasShareOneSessionAndRouteReadsAndWrites() throws {
+        sim.storages[cardID] = PTPStorageInfo(storageType: 4, description: "SD Card")
+        let original = sim.add("Music", folder: true)
+        let device = try open()
+        XCTAssertEqual(device.storages, [MtpStorage(id: internalID, name: "Internal"),
+                                         MtpStorage(id: cardID, name: "SD Card")])
+        let folder = try device.createFolder(name: "Music", storageID: cardID, parent: 0)
+        let url = try tempFile(Data("hi".utf8))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let id = try device.upload(fromFileDescriptor: file.fileDescriptor, storageID: cardID,
+                                   parent: folder, name: "song", size: 2, progress: nil)
+        XCTAssertEqual(sim.objects[id]?.data, Data("hi".utf8))
+        XCTAssertEqual(try device.list(storageID: cardID, parent: folder).map(\.id), [id])
+        try device.move(id: id, storageID: cardID, toParent: 0)
+        XCTAssertEqual(sim.objects[id]?.storage, cardID)
+        XCTAssertEqual(try device.list(storageID: cardID, parent: 0).map(\.id), [folder, id])
+        sim.ignoresStorageFilter = true
+        XCTAssertEqual(try device.list(storageID: internalID, parent: 0).map(\.id), [original])
+        XCTAssertEqual(try device.list(storageID: cardID, parent: 0).map(\.id), [folder, id])
+        XCTAssertEqual(sim.operations.filter { $0 == PTP.Op.openSession }.count, 1)
+    }
+
+    func testStorageRefreshSkipsEmptyAndUnavailableSlotsAndUsesFallbackLabels() throws {
+        sim.storages[internalID] = PTPStorageInfo(description: "  ", volumeLabel: "Phone")
+        sim.storages[0x0003_0000] = PTPStorageInfo()
+        sim.storages[cardID] = PTPStorageInfo(storageType: 4)
+        sim.unavailableStorages.insert(cardID)
+        let device = try open()
+        XCTAssertEqual(device.storages, [MtpStorage(id: internalID, name: "Phone")])
+        sim.unavailableStorages.remove(cardID)
+        try device.ping()
+        XCTAssertEqual(device.storages.last, MtpStorage(id: cardID, name: "Removable Storage"))
+        let reads = sim.operations.filter { $0 == PTP.Op.getStorageInfo }.count
+        try device.ping()
+        XCTAssertEqual(sim.operations.filter { $0 == PTP.Op.getStorageInfo }.count, reads)
+        sim.storages[cardID] = nil
+        try device.ping()
+        XCTAssertEqual(device.storages.map(\.id), [internalID])
+    }
+
     func testListsRootAndFolders() throws {
         let dcim = sim.add("DCIM", folder: true)
         let camera = sim.add("Camera", parent: dcim, folder: true)
         sim.add("IMG_0001.jpg", parent: camera, data: Data(repeating: 7, count: 1000))
         let device = try open()
 
-        let root = try device.list(parent: MtpAgentConfig.rootParent)
+        let root = try device.list(storageID: internalID, parent: MtpAgentConfig.rootParent)
         XCTAssertEqual(root.map(\.name), ["DCIM"])
         XCTAssertTrue(root[0].isFolder)
-        let photos = try device.list(parent: camera)
+        let photos = try device.list(storageID: internalID, parent: camera)
         XCTAssertEqual(photos.map(\.name), ["IMG_0001.jpg"])
         XCTAssertEqual(photos[0].size, 1000)
         XCTAssertEqual(photos[0].modified, 1_735_787_045)
@@ -142,7 +187,8 @@ final class NativeMtpDeviceTests: XCTestCase {
                 let url = try tempFile()
                 let handle = try FileHandle(forWritingTo: url)
                 var last: (UInt64, UInt64)?
-                try device.download(id: id, toFileDescriptor: handle.fileDescriptor) { done, total in
+                let entry = try XCTUnwrap(device.metadata(id: id))
+                try device.download(entry, toFileDescriptor: handle.fileDescriptor) { done, total in
                     last = (done, total)
                     return true
                 }
@@ -162,7 +208,8 @@ final class NativeMtpDeviceTests: XCTestCase {
         let device = try open()
         let url = try tempFile()
         let handle = try FileHandle(forWritingTo: url)
-        XCTAssertThrowsError(try device.download(id: id, toFileDescriptor: handle.fileDescriptor) { _, _ in false }) {
+        let entry = try XCTUnwrap(device.metadata(id: id))
+        XCTAssertThrowsError(try device.download(entry, toFileDescriptor: handle.fileDescriptor) { _, _ in false }) {
             XCTAssertEqual(($0 as? MtpError)?.kind, .disconnected, "a cancel reopens the session")
         }
     }
@@ -174,7 +221,8 @@ final class NativeMtpDeviceTests: XCTestCase {
         let handle = try FileHandle(forReadingFrom: url)
         let device = try open()
         var progressCalls = 0
-        let id = try device.upload(fromFileDescriptor: handle.fileDescriptor, parent: folder, name: "doc.pdf",
+        let id = try device.upload(fromFileDescriptor: handle.fileDescriptor, storageID: internalID,
+                                   parent: folder, name: "doc.pdf",
                                    size: UInt64(bytes.count)) { _, _ in progressCalls += 1; return true }
         XCTAssertEqual(sim.objects[id]?.name, "doc.pdf")
         XCTAssertEqual(sim.objects[id]?.parent, folder)
@@ -184,7 +232,7 @@ final class NativeMtpDeviceTests: XCTestCase {
 
     func testUploadToRootUsesTheMTPRootHandle() throws {
         let file = try FileHandle(forReadingFrom: tempFile(Data("hi".utf8)))   // keep it open
-        let id = try open().upload(fromFileDescriptor: file.fileDescriptor,
+        let id = try open().upload(fromFileDescriptor: file.fileDescriptor, storageID: internalID,
                                    parent: MtpAgentConfig.rootParent, name: "a.txt", size: 2, progress: nil)
         XCTAssertEqual(sim.objects[id]?.parent, PTP.all)
         XCTAssertEqual(sim.objects[id]?.data, Data("hi".utf8))
@@ -193,7 +241,7 @@ final class NativeMtpDeviceTests: XCTestCase {
 
     func testEmptyFileUpload() throws {
         let file = try FileHandle(forReadingFrom: tempFile())
-        let id = try open().upload(fromFileDescriptor: file.fileDescriptor,
+        let id = try open().upload(fromFileDescriptor: file.fileDescriptor, storageID: internalID,
                                    parent: MtpAgentConfig.rootParent, name: "empty", size: 0, progress: nil)
         XCTAssertEqual(sim.objects[id]?.data, Data())
         try file.close()
@@ -201,14 +249,14 @@ final class NativeMtpDeviceTests: XCTestCase {
 
     func testCreateFolderRenameMoveDelete() throws {
         let device = try open()
-        let folder = try device.createFolder(name: "Music", parent: MtpAgentConfig.rootParent)
+        let folder = try device.createFolder(name: "Music", storageID: internalID, parent: MtpAgentConfig.rootParent)
         XCTAssertEqual(sim.objects[folder]?.format, PTP.Format.association)
         let file = sim.add("song.mp3")
         try device.rename(id: file, to: "Song 🎵.mp3")
         XCTAssertEqual(sim.objects[file]?.name, "Song 🎵.mp3")
-        try device.move(id: file, toParent: folder)
+        try device.move(id: file, storageID: internalID, toParent: folder)
         XCTAssertEqual(sim.objects[file]?.parent, folder)
-        try device.move(id: file, toParent: MtpAgentConfig.rootParent)
+        try device.move(id: file, storageID: internalID, toParent: MtpAgentConfig.rootParent)
         XCTAssertEqual(sim.objects[file]?.parent, PTP.all)
         try device.delete(id: file)
         XCTAssertNil(sim.objects[file])
@@ -217,7 +265,7 @@ final class NativeMtpDeviceTests: XCTestCase {
     func testDeviceRefusalsMapToFailures() throws {
         let device = try open()
         XCTAssertThrowsError(try device.delete(id: 999)) { XCTAssertEqual(($0 as? MtpError)?.kind, .noSuchObject) }
-        XCTAssertThrowsError(try device.createFolder(name: "x", parent: 4242)) {
+        XCTAssertThrowsError(try device.createFolder(name: "x", storageID: internalID, parent: 4242)) {
             XCTAssertEqual(($0 as? MtpError)?.kind, .noSuchObject)
         }
         XCTAssertNoThrow(try device.ping(), "refusals keep the session in step")
@@ -226,7 +274,7 @@ final class NativeMtpDeviceTests: XCTestCase {
     func testMoveWithoutMoveObjectIsUnsupported() throws {
         sim.info.operations.remove(PTP.Op.moveObject)
         let file = sim.add("a")
-        XCTAssertThrowsError(try open().move(id: file, toParent: MtpAgentConfig.rootParent)) {
+        XCTAssertThrowsError(try open().move(id: file, storageID: internalID, toParent: MtpAgentConfig.rootParent)) {
             XCTAssertEqual(($0 as? MtpError)?.kind, .unsupported)
         }
     }
@@ -255,7 +303,7 @@ final class NativeMtpDeviceTests: XCTestCase {
         XCTAssertTrue(device.close())
         XCTAssertFalse(sim.sessionOpen)
         XCTAssertTrue(sim.closed)
-        XCTAssertThrowsError(try device.list(parent: 0))
+        XCTAssertThrowsError(try device.list(storageID: internalID, parent: 0))
     }
 
 }

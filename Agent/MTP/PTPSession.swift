@@ -203,10 +203,10 @@ final class NativeMtpDevice: MtpDevice {
     private let session: PTPSession
     private let info: PTPDeviceInfo
     private let name: String?
-    private let storageID: UInt32
+    private(set) var storages: [MtpStorage]
     private var closed = false
 
-    /// Open a PTP session, read the device and pick its first storage. Throws
+    /// Open one PTP session for all the device's storage areas. Throws
     /// `.notFileDevice` for cameras (every storage in the camera file system)
     /// and `.deviceBusy` for a device that reports no storage (locked phone).
     init(transport: PTPTransport) throws {
@@ -228,28 +228,16 @@ final class NativeMtpDevice: MtpDevice {
             }
             let deviceName = name ?? (info.model.isEmpty ? nil : info.model)
 
-            var reader = PTPReader(try session.transactIn(PTP.Op.getStorageIDs).data)
-            // A storage id with a zero low half is a slot without media.
-            let ids = try reader.u32Array().filter { $0 & 0xFFFF != 0 }
-            let storages = try ids.map { id in
-                (id, try PTPStorageInfo(decoding: session.transactIn(PTP.Op.getStorageInfo, [id]).data))
-            }
-            guard let first = storages.first else {
+            let storages = try Self.readStorages(session, deviceName: deviceName)
+            guard !storages.isEmpty else {
                 throw MtpError(.deviceBusy,
                     "The device didn't report any storage. Unlock it, and on a phone choose “File transfer” "
                     + "in the USB notification.")
             }
-            guard storages.contains(where: { $0.1.filesystemType != PTP.filesystemDCF }) else {
-                log.info("\(deviceName ?? "device", privacy: .public) is a camera (DCF storage only); leaving it alone")
-                throw MtpError(.notFileDevice, deviceName ?? "Camera")
-            }
-            if storages.count > 1 {
-                log.warning("device has several storages; only the first is shown")
-            }
             self.session = session
             self.info = info
             self.name = deviceName
-            self.storageID = first.0
+            self.storages = storages
         } catch {
             _ = try? session.transact(PTP.Op.closeSession)
             transport.close()
@@ -269,8 +257,47 @@ final class NativeMtpDevice: MtpDevice {
     func deviceName() -> String? { name }
     func serialNumber() -> String? { info.serialNumber.isEmpty ? nil : info.serialNumber }
 
+    private static func readStorages(_ session: PTPSession, deviceName: String?,
+                                     current: [MtpStorage]? = nil) throws -> [MtpStorage] {
+        var reader = PTPReader(try session.transactIn(PTP.Op.getStorageIDs).data)
+        // Zero low half = slot without media. Never address the "all" wildcard.
+        let ids = Set(try reader.u32Array().filter { $0 & 0xFFFF != 0 && $0 != PTP.all }).sorted()
+        if let current, current.map(\.id) == ids { return current }
+
+        var result: [MtpStorage] = []
+        var onlyDCF = true
+        for id in ids {
+            let info: PTPStorageInfo
+            do {
+                info = try PTPStorageInfo(decoding: session.transactIn(PTP.Op.getStorageInfo, [id]).data)
+            } catch let e as PTPResponseError where e.code == PTP.Response.invalidStorageID
+                || e.code == PTP.Response.storeNotAvailable {
+                // A card can disappear between GetStorageIDs and GetStorageInfo.
+                continue
+            }
+            if info.filesystemType != PTP.filesystemDCF { onlyDCF = false }
+            let label = [info.description, info.volumeLabel]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            let fallback: String
+            switch info.storageType {
+            case 1, 3: fallback = "Internal Storage"
+            case 2, 4: fallback = "Removable Storage"
+            default: fallback = "Storage"
+            }
+            result.append(MtpStorage(id: id, name: label ?? fallback))
+        }
+        if onlyDCF && !result.isEmpty {
+            log.info("\(deviceName ?? "device", privacy: .public) is a camera (DCF storage only); leaving it alone")
+            throw MtpError(.notFileDevice, deviceName ?? "Camera")
+        }
+        return result
+    }
+
     func ping() throws {
-        _ = try run("Checking the device") { try session.transactIn(PTP.Op.getStorageIDs) }
+        storages = try run("Checking the device") {
+            try Self.readStorages(session, deviceName: name, current: storages)
+        }
     }
 
     func pollEvents() -> [DeviceEvent] {
@@ -289,7 +316,7 @@ final class NativeMtpDevice: MtpDevice {
 
     // MARK: - Reads
 
-    func list(parent: UInt32) throws -> [MtpEntry] {
+    func list(storageID: UInt32, parent: UInt32) throws -> [MtpEntry] {
         try run("Listing folder \(parent)") {
             let atRoot = parent == MtpAgentConfig.rootParent
             var reader = PTPReader(try session.transactIn(PTP.Op.getObjectHandles,
@@ -328,8 +355,8 @@ final class NativeMtpDevice: MtpDevice {
                         modified: PTPDate.parse(info.modified))
     }
 
-    func download(id: UInt32, toFileDescriptor fd: Int32, progress: TransferProgress?) throws {
-        let expected = try metadata(id: id)?.size
+    func download(_ entry: MtpEntry, toFileDescriptor fd: Int32, progress: TransferProgress?) throws {
+        let id = entry.id
         // Write through FileHandle rather than a Data.withUnsafeBytes closure:
         // Xcode 26.6 miscompiles a pointer-closure in a throwing context (it
         // can leave the buffer pointer in the error register), which is what
@@ -342,7 +369,7 @@ final class NativeMtpDevice: MtpDevice {
                 } catch {
                     throw MtpError(.failed, "Couldn't write the downloaded file (\(error.localizedDescription)).")
                 }
-                return progress?(received, total ?? expected ?? 0) ?? true
+                return progress?(received, total ?? entry.size) ?? true
             }))
         }
     }
@@ -355,7 +382,7 @@ final class NativeMtpDevice: MtpDevice {
         parent == MtpAgentConfig.rootParent ? PTP.all : parent
     }
 
-    func upload(fromFileDescriptor fd: Int32, parent: UInt32, name: String, size: UInt64,
+    func upload(fromFileDescriptor fd: Int32, storageID: UInt32, parent: UInt32, name: String, size: UInt64,
                 progress: TransferProgress?) throws -> UInt32 {
         try run("Uploading “\(name)”") {
             let parentArg = Self.createParent(parent)
@@ -409,7 +436,7 @@ final class NativeMtpDevice: MtpDevice {
         }
     }
 
-    func createFolder(name: String, parent: UInt32) throws -> UInt32 {
+    func createFolder(name: String, storageID: UInt32, parent: UInt32) throws -> UInt32 {
         try run("Creating folder “\(name)”") {
             let parentArg = Self.createParent(parent)
             let objectInfo = PTPObjectInfo(storageID: storageID, format: PTP.Format.association,
@@ -437,7 +464,7 @@ final class NativeMtpDevice: MtpDevice {
         }
     }
 
-    func move(id: UInt32, toParent parent: UInt32) throws {
+    func move(id: UInt32, storageID: UInt32, toParent parent: UInt32) throws {
         guard info.operations.contains(PTP.Op.moveObject) else {
             throw MtpError(.unsupported, "This device can't move files between folders.")
         }

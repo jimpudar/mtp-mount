@@ -5,8 +5,7 @@ import os
 
 private let log = Logger(subsystem: MtpAgentConfig.logSubsystem, category: "app")
 
-/// A device as the window shows it. A location exists only while its device is
-/// attached, so a row is normally connected.
+/// A storage location as the window shows it.
 struct DeviceRow: Identifiable, Equatable {
     var id: String { key }
     let key: String
@@ -24,7 +23,7 @@ enum AgentProblem: Equatable {
     case error(message: String)
 }
 
-/// Installs the helper agent, keeps one File Provider domain per device, and
+/// Installs the helper agent, keeps one File Provider domain per storage area, and
 /// tracks the state the window shows.
 @MainActor
 final class DomainController: ObservableObject {
@@ -175,9 +174,8 @@ final class DomainController: ObservableObject {
 
     // MARK: - Domains
 
-    /// Install the helper and bring the domains up to date: a location for each
-    /// attached device, and none for devices that are gone. Downloaded files and
-    /// pending uploads of a still-attached device are kept.
+    /// Install the helper and reconcile the storage locations. Keep downloaded
+    /// files and pending uploads for storage areas that are still present.
     func register() async {
         await registerAgent()
         await refresh()

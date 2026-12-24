@@ -40,7 +40,7 @@ Platform decision: Apple Silicon only, macOS 14+, latest Xcode (no Intel support
 - [x] `disable-library-validation` only in Debug (release agent signed without it)
 - [x] Scripts: `.appex` lookup can't silently exit under `pipefail`; libusb resolved robustly; `make-dmg.sh` parses flags properly, uses `ditto`, fails on Gatekeeper rejection when notarizing
 - [x] Provisioning profiles installed where current Xcode looks for them
-- [ ] *deferred* — multiple storages (SD card) shown as top-level folders: needs an identifier scheme change and hardware to test; a warning is logged when a device has >1 storage
+- [x] Multiple storage areas (including SD cards) appear as separate Finder locations sharing one MTP session. Hardware checks are in `HARDWARE-TESTS.md`
 - [ ] *deferred* — copy+delete fallback for devices without MoveObject (File Provider requires the identifier to stay stable across `modifyItem`, which a re-upload can't do)
 - [ ] *won't fix* — `SMAppService` instead of a hand-written LaunchAgent: the README records that BTM refuses the non-sandboxed helper; relocation is handled instead
 

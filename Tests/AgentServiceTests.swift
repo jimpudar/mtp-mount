@@ -29,7 +29,10 @@ final class AgentServiceTests: XCTestCase {
     }
 
     private func list(_ parent: UInt32 = 0, on device: FakeDevice? = nil) -> (entries: [MtpEntry]?, error: NSError?) {
-        let key = (device ?? phone).key
+        list(parent, key: (device ?? phone).key)
+    }
+
+    private func list(_ parent: UInt32 = 0, key: String) -> (entries: [MtpEntry]?, error: NSError?) {
         let (data, error): (Data?, NSError?) = call { reply in
             service.list(device: key, parent: parent) { reply(($0, $1)) }
         }
@@ -62,7 +65,10 @@ final class AgentServiceTests: XCTestCase {
     }
 
     private func changeSet(since seq: UInt64, on device: FakeDevice? = nil) -> (set: ChangeSet?, error: NSError?) {
-        let key = (device ?? phone).key
+        changeSet(since: seq, key: (device ?? phone).key)
+    }
+
+    private func changeSet(since seq: UInt64, key: String) -> (set: ChangeSet?, error: NSError?) {
         let (data, error): (Data?, NSError?) = call { reply in
             service.changes(device: key, since: seq) { reply(($0, $1)) }
         }
@@ -226,6 +232,152 @@ final class AgentServiceTests: XCTestCase {
         phone.alive = false
         _ = list()
         XCTAssertTrue(restartRequested)
+    }
+
+    // MARK: - Multiple storage areas
+
+    private let card = MtpStorage(id: 2, name: "SD Card")
+    private var cardKey: String { DeviceKey.storage(card.id, on: phone.key) }
+    private var internalKey: String { DeviceKey.storage(1, on: phone.key) }
+
+    func testLocationsShareOneSessionAndCloseTogether() throws {
+        phone.storages.append(card)
+        phone.add("DCIM", folder: true)
+        phone.add("Music", storageID: card.id, folder: true)
+        let first = overview()
+        let local = try XCTUnwrap(first.device(internalKey))
+        let sd = try XCTUnwrap(first.device(cardKey))
+        XCTAssertEqual(first.devices.count, 2)
+        XCTAssertEqual(local.name, "Fake Phone — Internal Storage")
+        XCTAssertEqual(sd.name, "Fake Phone — SD Card")
+        XCTAssertEqual(local.sessionID, sd.sessionID)
+        XCTAssertTrue(changes.contains(.opened(local)))
+        XCTAssertTrue(changes.contains(.opened(sd)))
+        XCTAssertEqual(list(key: internalKey).entries?.map(\.name), ["DCIM"])
+        XCTAssertEqual(list(key: cardKey).entries?.map(\.name), ["Music"])
+        XCTAssertEqual(list().error?.mtpFailure, .noDevice, "An old device key must not pick an arbitrary area")
+        XCTAssertEqual(bus.openCount, 1)
+
+        phone.alive = false
+        XCTAssertEqual(list(key: cardKey).error?.mtpFailure, .disconnected)
+        XCTAssertFalse(phone.isOpen)
+        for key in [internalKey, cardKey] {
+            XCTAssertTrue(changes.contains(.lost(key: key, error: .disconnected)))
+        }
+        phone.storages.reverse()
+        hotplug()
+        XCTAssertEqual(overview().device(cardKey)?.name, sd.name)
+        XCTAssertNotEqual(overview().device(cardKey)?.sessionID, sd.sessionID)
+        XCTAssertEqual(list(key: internalKey).entries?.map(\.name), ["DCIM"])
+    }
+
+    func testStorageLabelsDoNotDetermineIdentity() {
+        phone.storages = [MtpStorage(id: 1, name: "SD/Card"), MtpStorage(id: 2, name: "SD:Card")]
+        let locations = overview().devices
+        XCTAssertEqual(Set(locations.map(\.key)), [internalKey, cardKey])
+        XCTAssertEqual(Set(locations.map(\.name)).count, 2)
+        XCTAssertFalse(locations.contains { $0.name.contains("/") || $0.name.contains(":") })
+    }
+
+    func testCardInsertionAndRemovalKeepTheOriginalLocationAndSession() throws {
+        let first = try XCTUnwrap(status())
+        XCTAssertEqual(first.name, phone.name)
+        phone.storages.append(card)
+        phone.pendingEvents = [.storageChanged]
+        poll()
+        XCTAssertTrue(changes.contains { if case .opened(let s) = $0 { return s.key == cardKey }; return false })
+        XCTAssertEqual(status()?.sessionID, first.sessionID)
+        XCTAssertEqual(overview().devices.count, 2)
+        XCTAssertNil(list(key: cardKey).error)
+
+        phone.storages.removeLast()
+        phone.pendingEvents = [.storageChanged]
+        poll()
+        XCTAssertTrue(changes.contains(.lost(key: cardKey, error: .noDevice)))
+        XCTAssertEqual(list(key: cardKey).error?.mtpFailure, .noDevice)
+        XCTAssertEqual(overview().devices.map(\.key), [phone.key])
+        XCTAssertEqual(status()?.sessionID, first.sessionID)
+        XCTAssertEqual(bus.openCount, 1)
+    }
+
+    func testStorageChangesAreScopedToTheirLocation() {
+        phone.storages.append(card)
+        _ = overview()
+        let id = phone.addOnDevice("photo", storageID: card.id)
+        XCTAssertEqual(changeSet(since: 0, key: internalKey).set?.updated, [])
+        XCTAssertEqual(changeSet(since: 0, key: cardKey).set?.updated.map(\.id), [id])
+        phone.removeOnDevice(id)
+        XCTAssertEqual(changeSet(since: 1, key: internalKey).set?.deleted, [])
+        XCTAssertEqual(changeSet(since: 1, key: cardKey).set?.deleted, [id])
+        // A lagging enumerator may see both events in one batch.
+        XCTAssertEqual(changeSet(since: 0, key: internalKey).set?.deleted, [])
+        XCTAssertEqual(changeSet(since: 0, key: cardKey).set?.deleted, [id])
+    }
+
+    func testOverviewDetectsCardReplacementWithoutStorageEvents() throws {
+        phone.storages.append(card)
+        let original = try XCTUnwrap(overview().device(cardKey))
+        phone.storages.removeLast()
+        XCTAssertEqual(overview().devices.map(\.key), [internalKey])
+        XCTAssertEqual(list(key: cardKey).error?.mtpFailure, .noDevice)
+        phone.storages.append(MtpStorage(id: card.id, name: "New Card"))
+        let replacement = try XCTUnwrap(overview().device(cardKey))
+        XCTAssertEqual(replacement.name, "Fake Phone — New Card")
+        XCTAssertEqual(replacement.sessionID, original.sessionID)
+        XCTAssertEqual(changeSet(since: original.changeSeq, key: cardKey).set?.expired, true)
+        XCTAssertNil(list(key: internalKey).error)
+    }
+
+    func testWritesAndNameCollisionsUseSelectedStorage() throws {
+        phone.storages.append(card)
+        phone.add("Music", folder: true)
+        phone.add("song")
+        let (folder, error): (UInt32, NSError?) = call { reply in
+            service.createFolder(device: cardKey, parent: 0, name: "Music") { reply(($0, $1)) }
+        }
+        XCTAssertNil(error)
+        XCTAssertEqual(phone.objects[folder]?.storageID, card.id)
+        let source = try XCTUnwrap(FileHandle(forReadingAtPath: "/dev/null"))
+        let (id, uploadError): (UInt32, NSError?) = call { reply in
+            service.upload(device: cardKey, parent: 0, name: "song", size: 10, from: source) { reply(($0, $1)) }
+        }
+        XCTAssertNil(uploadError)
+        let moveError: NSError? = call { service.move(device: cardKey, objectID: id, toParent: folder, reply: $0) }
+        XCTAssertNil(moveError)
+        XCTAssertEqual(list(folder, key: cardKey).entries?.map(\.id), [id])
+        let renameError: NSError? = call { service.rename(device: cardKey, objectID: folder, to: "SONG", reply: $0) }
+        XCTAssertNil(renameError)
+        let deleteError: NSError? = call {
+            service.delete(device: cardKey, objectID: folder, recursive: true, reply: $0)
+        }
+        XCTAssertNil(deleteError)
+        XCTAssertEqual(list(key: cardKey).entries, [])
+        XCTAssertEqual(list(key: internalKey).entries?.map(\.name), ["Music", "song"])
+    }
+
+    func testRequestsCannotUseHandlesFromAnotherStorage() throws {
+        phone.storages.append(card)
+        let folder = phone.add("Private", folder: true)
+        let file = phone.add("a", parent: folder)
+        let other = phone.add("b", storageID: card.id)
+        XCTAssertEqual(list(folder, key: cardKey).error?.mtpFailure, .noSuchObject)
+        let item: NSError? = call { reply in
+            service.item(device: cardKey, objectID: file) { _, error in reply(error) }
+        }
+        let target = try XCTUnwrap(FileHandle(forWritingAtPath: "/dev/null"))
+        let fetch: NSError? = call { service.fetch(device: cardKey, objectID: file, into: target, reply: $0) }
+        let rename: NSError? = call { service.rename(device: cardKey, objectID: file, to: "x", reply: $0) }
+        let move: NSError? = call { service.move(device: cardKey, objectID: other, toParent: folder, reply: $0) }
+        let remove: NSError? = call { service.delete(device: cardKey, objectID: folder, recursive: true, reply: $0) }
+        let create: NSError? = call { reply in
+            service.createFolder(device: cardKey, parent: folder, name: "bad") { _, error in reply(error) }
+        }
+        for error in [item, fetch, rename, move, remove, create] {
+            XCTAssertEqual(error?.mtpFailure, .noSuchObject)
+        }
+        XCTAssertEqual(phone.objects[file]?.name, "a")
+        XCTAssertEqual(phone.objects[other]?.parentID, 0)
+        XCTAssertTrue(phone.isOpen)
     }
 
     // MARK: - Device events / change journal

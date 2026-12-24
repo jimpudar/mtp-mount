@@ -40,11 +40,10 @@ final class AgentService: NSObject, MtpAgentXPC {
     /// replug; DCF cameras stay put until detached (opening them is expensive).
     private var ptpCameras: Set<UInt64> = []
     private var devices: [String: OpenDevice] = [:]
+    private var locations: [String: Location] = [:]
     private var eventTimer: DispatchSourceTimer?
 
-    /// Called on the device queue when a device's session opens, is lost, or
-    /// the device reported changes: that device's File Provider domain should
-    /// be signalled (and created, if it's new).
+    /// Called on the device queue for each affected File Provider domain.
     var onChange: ((DeviceChange) -> Void)?
     /// Called when a device couldn't be released safely; the process should
     /// exit so launchd can start a fresh agent that can open it again.
@@ -70,12 +69,18 @@ final class AgentService: NSObject, MtpAgentXPC {
 
     /// One open device and its change journal.
     private final class OpenDevice {
-        enum Change { case updated(UInt32), deleted(UInt32), rescan }
+        enum Change { case updated(UInt32), deleted(UInt32, storageID: UInt32?), rescan }
 
         let key: String
         let raw: RawDeviceInfo
         let device: MtpDevice
         let sessionID: String
+        /// Keep the existing domain for a device opened with just one area,
+        /// even if a card is inserted later. Never redirect it to another ID.
+        let singleStorageID: UInt32?
+        /// ObjectRemoved carries only a handle. Remember which storage Finder
+        /// saw it on, without caching any file metadata.
+        var owners: [UInt32: UInt32] = [:]
         var journal: [(seq: UInt64, change: Change)] = []
         var changeSeq: UInt64 = 0
         /// Positions at or below this are no longer covered by the journal.
@@ -86,11 +91,7 @@ final class AgentService: NSObject, MtpAgentXPC {
             self.raw = raw
             self.device = device
             self.sessionID = sessionID
-        }
-
-        var status: DeviceStatus {
-            DeviceStatus(key: key, name: device.deviceName() ?? "MTP Device", serial: device.serialNumber(),
-                         sessionID: sessionID, changeSeq: changeSeq)
+            singleStorageID = device.storages.count == 1 ? device.storages.first?.id : nil
         }
 
         func record(_ change: Change) {
@@ -101,6 +102,100 @@ final class AgentService: NSObject, MtpAgentXPC {
                 journalFloor = journal[dropped - 1].seq
                 journal.removeFirst(dropped)
             }
+        }
+    }
+
+    /// One Finder location. All requests in it are scoped to one storage,
+    /// including operations that use only a handle on the wire.
+    private struct Location {
+        let open: OpenDevice
+        let storageID: UInt32
+        let key: String
+        let name: String
+        var device: MtpDevice { open.device }
+
+        var status: DeviceStatus {
+            DeviceStatus(key: key, name: name, serial: device.serialNumber(),
+                         sessionID: open.sessionID, changeSeq: open.changeSeq)
+        }
+
+        func existing(_ id: UInt32) throws -> MtpEntry {
+            guard let entry = try device.metadata(id: id), entry.storageID == storageID else {
+                throw MtpError(.noSuchObject, "No such object on this storage.")
+            }
+            open.owners[id] = storageID
+            return entry
+        }
+
+        func list(parent: UInt32) throws -> [MtpEntry] {
+            // GetObjectInfo can report either root sentinel. Never let a
+            // foreign parent through to an upload or MoveObject.
+            let parent = parent == PTP.all ? MtpAgentConfig.rootParent : parent
+            if parent != MtpAgentConfig.rootParent, try !existing(parent).isFolder {
+                throw MtpError(.noSuchObject, "The parent isn't a folder.")
+            }
+            let entries = try device.list(storageID: storageID, parent: parent)
+            for entry in entries { open.owners[entry.id] = storageID }
+            return entries
+        }
+
+        /// FAT/exFAT and many Android filesystems compare names case-insensitively.
+        func checkNameFree(_ name: String, in parent: UInt32, excluding: UInt32? = nil) throws {
+            let clash = try list(parent: parent).contains {
+                $0.id != excluding && $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }
+            if clash { throw MtpError(.nameCollision, "“\(name)” already exists in that folder.") }
+        }
+
+        func deleteTree(_ id: UInt32, recursive: Bool) throws {
+            let entry = try existing(id)
+            if entry.isFolder {
+                let children = try device.list(storageID: storageID, parent: id)
+                if !recursive && !children.isEmpty {
+                    throw MtpError(.directoryNotEmpty, "The folder “\(entry.name)” is not empty.")
+                }
+                for child in children { try deleteTree(child.id, recursive: true) }
+            }
+            try device.delete(id: id)
+        }
+    }
+
+    private func locations(for open: OpenDevice) -> [Location] {
+        locations.values.filter { $0.open === open }
+    }
+
+    /// Reconcile storage changes without closing the USB session or removing
+    /// another area's domain (which could have pending uploads).
+    private func syncLocations(_ open: OpenDevice, storageChanged: Bool = false) {
+        let storages = open.device.storages
+        let ids = Set(storages.map(\.id))
+        let mounted = locations(for: open)
+        let removed = mounted.filter { !ids.contains($0.storageID) }
+        // Even without a StoreRemoved event, an old anchor must expire if
+        // the slot later comes back with the same storage ID.
+        if storageChanged || !removed.isEmpty { open.record(.rescan) }
+        if removed.isEmpty && mounted.count == ids.count { return }
+        for location in removed {
+            locations[location.key] = nil
+            onChange?(.lost(key: location.key, error: .noDevice))
+        }
+        if !removed.isEmpty { open.owners = open.owners.filter { ids.contains($0.value) } }
+        let deviceName = open.device.deviceName() ?? "MTP Device"
+        var names = Set(locations(for: open).map { $0.name.lowercased() })
+        for storage in storages {
+            let single = storage.id == open.singleStorageID
+            let key = single ? open.key : DeviceKey.storage(storage.id, on: open.key)
+            guard locations[key] == nil else { continue }
+            let label = storage.name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+            var name = single ? deviceName : "\(deviceName) — \(label)"
+            if names.contains(name.lowercased()) {
+                name += String(format: " (%08X)", storage.id)
+            }
+            names.insert(name.lowercased())
+            let location = Location(open: open, storageID: storage.id, key: key, name: name)
+            locations[key] = location
+            log.info("opened \(name, privacy: .public) as \(key, privacy: .public)")
+            onChange?(.opened(location.status))
         }
     }
 
@@ -164,16 +259,15 @@ final class AgentService: NSObject, MtpAgentXPC {
             epoch += 1
             let open = OpenDevice(key: key, raw: raw, device: device, sessionID: "\(instance)-\(epoch)")
             devices[key] = open
-            log.info("opened \(open.status.name, privacy: .public) as \(key, privacy: .public)")
-            onChange?(.opened(open.status))
+            syncLocations(open)
         }
     }
 
-    /// The open device for `key`, scanning for it if needed.
-    private func openDevice(_ key: String) throws -> OpenDevice {
-        if let open = devices[key] { return open }
+    /// Resolve only an advertised location, scanning for its device if needed.
+    private func openLocation(_ key: String) throws -> Location {
+        if let location = locations[key] { return location }
         scan()
-        if let open = devices[key] { return open }
+        if let location = locations[key] { return location }
         if let problem, problem.kind == .deviceBusy { throw problem }
         throw MtpError(.noDevice, "The device isn't connected.")
     }
@@ -185,15 +279,30 @@ final class AgentService: NSObject, MtpAgentXPC {
         log.error("dropping \(open.key, privacy: .public): \(error.message, privacy: .public)")
         devices[open.key] = nil
         let released = open.device.close()
-        onChange?(.lost(key: open.key, error: error.kind))
+        for location in locations(for: open) {
+            locations[location.key] = nil
+            onChange?(.lost(key: location.key, error: error.kind))
+        }
         if !released { onUnsafeClose?() }
     }
 
-    /// Check every open session; drop the dead ones.
-    private func pingAll() {
-        for open in Array(devices.values) {
-            do { try open.device.ping() } catch { drop(open, after: MtpError(error)) }
+    private func ping(_ open: OpenDevice, storageChanged: Bool = false) {
+        do {
+            try open.device.ping()
+            syncLocations(open, storageChanged: storageChanged)
+        } catch {
+            let e = MtpError(error)
+            if e.kind.isTransport || e.kind == .notFileDevice {
+                drop(open, after: e)
+            } else {
+                if storageChanged { open.record(.rescan) }
+                log.error("checking storage on \(open.key, privacy: .public) failed: \(e.message, privacy: .public)")
+            }
         }
+    }
+
+    private func pingAll() {
+        for open in Array(devices.values) { ping(open) }
     }
 
     /// USB devices came or went (from the hotplug monitor): check the open
@@ -229,25 +338,29 @@ final class AgentService: NSObject, MtpAgentXPC {
         for open in Array(devices.values) {
             let events = open.device.pollEvents()
             guard !events.isEmpty else { continue }
-            var changed = false
+            let previousSeq = open.changeSeq
+            var storageChanged = false
+            var linkLost = false
             for event in events {
                 switch event {
-                case .objectAdded(let id): open.record(.updated(id)); changed = true
-                case .objectRemoved(let id): open.record(.deleted(id)); changed = true
-                case .storageChanged: open.record(.rescan); changed = true
-                case .linkLost:
-                    do { try open.device.ping() } catch { drop(open, after: MtpError(error)) }
+                case .objectAdded(let id): open.record(.updated(id))
+                case .objectRemoved(let id):
+                    open.record(.deleted(id, storageID: open.owners.removeValue(forKey: id)))
+                case .storageChanged: storageChanged = true
+                case .linkLost: linkLost = true
                 }
             }
-            if changed, devices[open.key] === open {
+            if storageChanged || linkLost { ping(open, storageChanged: storageChanged) }
+            if previousSeq != open.changeSeq, devices[open.key] === open {
                 log.info("\(open.key, privacy: .public) reported changes; journal at \(open.changeSeq)")
-                onChange?(.changed(open.status))
+                for location in locations(for: open) { onChange?(.changed(location.status)) }
             }
         }
     }
 
     /// Describe a device's journal after `seq` as updated entries and deleted ids.
-    private func changeSet(_ open: OpenDevice, since seq: UInt64) throws -> ChangeSet {
+    private func changeSet(_ location: Location, since seq: UInt64) throws -> ChangeSet {
+        let open = location.open
         let entries = open.journal.filter { $0.seq > seq }
         var result = ChangeSet(serial: open.device.serialNumber(), sessionID: open.sessionID,
                                latestSeq: open.changeSeq, expired: false, updated: [], deleted: [])
@@ -258,21 +371,35 @@ final class AgentService: NSObject, MtpAgentXPC {
             result.expired = true
             return result
         }
-        // Last word per object wins; re-read added objects (they may be gone again).
-        var exists: [UInt32: Bool] = [:]
+        // Coalesce before filtering by storage. Otherwise a removal on the
+        // card can leave a stale add in another location's batch.
+        var latest: [UInt32: OpenDevice.Change] = [:]
         var order: [UInt32] = []
         for (_, change) in entries {
             switch change {
-            case .updated(let id): if exists[id] == nil { order.append(id) }; exists[id] = true
-            case .deleted(let id): if exists[id] == nil { order.append(id) }; exists[id] = false
+            case .updated(let id), .deleted(let id, _):
+                if latest[id] == nil { order.append(id) }
+                latest[id] = change
             case .rescan: break
             }
         }
         for id in order {
-            if exists[id] == true, let entry = try open.device.metadata(id: id) {
+            if case .updated = latest[id], let entry = try open.device.metadata(id: id) {
+                guard entry.storageID == location.storageID else { continue }
+                open.owners[id] = entry.storageID
                 result.updated.append(entry)
             } else {
-                result.deleted.append(id)
+                // Only report removals to the area that exposed the handle.
+                // With one area there is no ambiguity, even for unseen IDs.
+                let owner: UInt32?
+                if case .deleted(_, let storageID) = latest[id] {
+                    owner = storageID
+                } else {
+                    owner = open.owners[id]  // vanished before the re-read
+                }
+                if owner == location.storageID || (owner == nil && open.device.storages.count == 1) {
+                    result.deleted.append(id)
+                }
             }
         }
         return result
@@ -280,17 +407,17 @@ final class AgentService: NSObject, MtpAgentXPC {
 
     // MARK: - Request plumbing
 
-    /// Run `body` on the device queue against the open device `key` and reply
+    /// Run `body` on the device queue against the location `key` and reply
     /// with its result or a mapped error.
     private func perform<T>(_ key: String, _ what: @autoclosure @escaping () -> String,
-                            _ body: @escaping (OpenDevice) throws -> T,
+                            _ body: @escaping (Location) throws -> T,
                             reply: @escaping (Result<T, MtpError>) -> Void) {
         queue.async {
             var target: OpenDevice?
             do {
-                let open = try self.openDevice(key)
-                target = open
-                reply(.success(try body(open)))
+                let location = try self.openLocation(key)
+                target = location.open
+                reply(.success(try body(location)))
             } catch {
                 let e = MtpError(error)
                 if e.kind.isTransport, let target { self.drop(target, after: e) }
@@ -298,38 +425,6 @@ final class AgentService: NSObject, MtpAgentXPC {
                 reply(.failure(e))
             }
         }
-    }
-
-    /// Fail with `.nameCollision` if `parent` already has a child called `name`
-    /// (other than `excluding`). Compared case-insensitively: device storage is
-    /// usually FAT/exFAT or a case-folding Android filesystem.
-    private static func checkNameFree(_ name: String, in parent: UInt32, on device: MtpDevice,
-                                      excluding: UInt32? = nil) throws {
-        let clash = try device.list(parent: parent).contains {
-            $0.id != excluding && $0.name.caseInsensitiveCompare(name) == .orderedSame
-        }
-        if clash { throw MtpError(.nameCollision, "“\(name)” already exists in that folder.") }
-    }
-
-    private static func existing(_ id: UInt32, on device: MtpDevice) throws -> MtpEntry {
-        guard let entry = try device.metadata(id: id) else {
-            throw MtpError(.noSuchObject, "No such object on the device.")
-        }
-        return entry
-    }
-
-    private static func deleteTree(_ id: UInt32, recursive: Bool, on device: MtpDevice) throws {
-        let entry = try existing(id, on: device)
-        if entry.isFolder {
-            let children = try device.list(parent: id)
-            if !children.isEmpty {
-                guard recursive else {
-                    throw MtpError(.directoryNotEmpty, "The folder “\(entry.name)” is not empty.")
-                }
-                for child in children { try deleteTree(child.id, recursive: true, on: device) }
-            }
-        }
-        try device.delete(id: id)
     }
 
     /// A transfer progress callback driving `progress` (the caller's progress
@@ -389,7 +484,7 @@ final class AgentService: NSObject, MtpAgentXPC {
             self.pingAll()
             self.scan()
             let overview = AgentOverview(
-                devices: self.devices.values.map(\.status).sorted { $0.name < $1.name },
+                devices: self.locations.values.map(\.status).sorted { $0.name < $1.name },
                 problem: self.problem?.kind,
                 message: self.problem?.message,
                 ignoredDevices: self.ignored.values.sorted(),
@@ -403,37 +498,38 @@ final class AgentService: NSObject, MtpAgentXPC {
             // Don't open a device just to answer this: if it isn't open, the
             // anchor's session is over anyway.
             self.pollDeviceEventsOnQueue()
-            guard let open = self.devices[key] else {
+            guard let location = self.locations[key] else {
                 reply(nil, MtpError(.noDevice, "The device isn't connected.").nsError)
                 return
             }
             do {
-                reply(try Self.encode(try self.changeSet(open, since: seq)), nil)
+                reply(try Self.encode(try self.changeSet(location, since: seq)), nil)
             } catch {
                 let e = MtpError(error)
-                if e.kind.isTransport { self.drop(open, after: e) }
+                if e.kind.isTransport { self.drop(location.open, after: e) }
                 reply(nil, e.nsError)
             }
         }
     }
 
     func list(device key: String, parent: UInt32, reply: @escaping (Data?, NSError?) -> Void) {
-        perform(key, "list(parent: \(parent))", { try Self.encode(try $0.device.list(parent: parent)) },
+        perform(key, "list(parent: \(parent))", { try Self.encode(try $0.list(parent: parent)) },
                 reply: Self.dataReply(reply))
     }
 
     func item(device key: String, objectID: UInt32, reply: @escaping (Data?, NSError?) -> Void) {
-        perform(key, "item(\(objectID))", { try Self.encode(try Self.existing(objectID, on: $0.device)) },
+        perform(key, "item(\(objectID))", { try Self.encode(try $0.existing(objectID)) },
                 reply: Self.dataReply(reply))
     }
 
     func fetch(device key: String, objectID: UInt32, into destination: FileHandle,
                reply: @escaping (NSError?) -> Void) {
         let progress = Self.callerProgress(size: 0)
-        perform(key, "fetch(\(objectID))", { (open: OpenDevice) -> Void in
+        perform(key, "fetch(\(objectID))", { (location: Location) -> Void in
             defer { try? destination.close() }
-            try open.device.download(id: objectID, toFileDescriptor: destination.fileDescriptor,
-                                     progress: Self.transferProgress(progress))
+            let entry = try location.existing(objectID)
+            try location.device.download(entry, toFileDescriptor: destination.fileDescriptor,
+                                         progress: Self.transferProgress(progress))
         }) { result in
             if case .failure = result { try? destination.close() }
             Self.voidReply(reply)(result)
@@ -443,11 +539,14 @@ final class AgentService: NSObject, MtpAgentXPC {
     func upload(device key: String, parent: UInt32, name: String, size: UInt64, from source: FileHandle,
                 reply: @escaping (UInt32, NSError?) -> Void) {
         let progress = Self.callerProgress(size: size)
-        perform(key, "upload to \(parent)", { (open: OpenDevice) -> UInt32 in
+        perform(key, "upload to \(parent)", { (location: Location) -> UInt32 in
             defer { try? source.close() }
-            try Self.checkNameFree(name, in: parent, on: open.device)
-            return try open.device.upload(fromFileDescriptor: source.fileDescriptor, parent: parent,
-                                          name: name, size: size, progress: Self.transferProgress(progress))
+            try location.checkNameFree(name, in: parent)
+            let id = try location.device.upload(fromFileDescriptor: source.fileDescriptor,
+                                                storageID: location.storageID, parent: parent,
+                                                name: name, size: size, progress: Self.transferProgress(progress))
+            location.open.owners[id] = location.storageID
+            return id
         }) { result in
             if case .failure = result { try? source.close() }
             Self.idReply(reply)(result)
@@ -456,32 +555,34 @@ final class AgentService: NSObject, MtpAgentXPC {
 
     func createFolder(device key: String, parent: UInt32, name: String,
                       reply: @escaping (UInt32, NSError?) -> Void) {
-        perform(key, "createFolder in \(parent)", { (open: OpenDevice) -> UInt32 in
-            try Self.checkNameFree(name, in: parent, on: open.device)
-            return try open.device.createFolder(name: name, parent: parent)
+        perform(key, "createFolder in \(parent)", { (location: Location) -> UInt32 in
+            try location.checkNameFree(name, in: parent)
+            let id = try location.device.createFolder(name: name, storageID: location.storageID, parent: parent)
+            location.open.owners[id] = location.storageID
+            return id
         }, reply: Self.idReply(reply))
     }
 
     func delete(device key: String, objectID: UInt32, recursive: Bool, reply: @escaping (NSError?) -> Void) {
-        perform(key, "delete(\(objectID))", { (open: OpenDevice) -> Void in
-            try Self.deleteTree(objectID, recursive: recursive, on: open.device)
+        perform(key, "delete(\(objectID))", { (location: Location) -> Void in
+            try location.deleteTree(objectID, recursive: recursive)
         }, reply: Self.voidReply(reply))
     }
 
     func rename(device key: String, objectID: UInt32, to newName: String, reply: @escaping (NSError?) -> Void) {
-        perform(key, "rename(\(objectID))", { (open: OpenDevice) -> Void in
-            let entry = try Self.existing(objectID, on: open.device)
-            try Self.checkNameFree(newName, in: entry.parentID, on: open.device, excluding: objectID)
-            try open.device.rename(id: objectID, to: newName)
+        perform(key, "rename(\(objectID))", { (location: Location) -> Void in
+            let entry = try location.existing(objectID)
+            try location.checkNameFree(newName, in: entry.parentID, excluding: objectID)
+            try location.device.rename(id: objectID, to: newName)
         }, reply: Self.voidReply(reply))
     }
 
     func move(device key: String, objectID: UInt32, toParent newParent: UInt32,
               reply: @escaping (NSError?) -> Void) {
-        perform(key, "move(\(objectID) → \(newParent))", { (open: OpenDevice) -> Void in
-            let entry = try Self.existing(objectID, on: open.device)
-            try Self.checkNameFree(entry.name, in: newParent, on: open.device, excluding: objectID)
-            try open.device.move(id: objectID, toParent: newParent)
+        perform(key, "move(\(objectID) → \(newParent))", { (location: Location) -> Void in
+            let entry = try location.existing(objectID)
+            try location.checkNameFree(entry.name, in: newParent, excluding: objectID)
+            try location.device.move(id: objectID, storageID: location.storageID, toParent: newParent)
         }, reply: Self.voidReply(reply))
     }
 }

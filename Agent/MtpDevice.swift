@@ -42,6 +42,13 @@ struct RawDeviceInfo: Equatable, Hashable {
     var product: UInt16
 }
 
+/// A storage area in one MTP session. IDs, unlike labels, distinguish media
+/// even when two cards report the same name.
+struct MtpStorage: Equatable {
+    let id: UInt32
+    let name: String
+}
+
 /// Finds and opens devices. `NativeMtpBus` implements it over IOUSBHost; tests
 /// use a fake. Not thread-safe: callers serialize.
 protocol MtpBus: AnyObject {
@@ -60,21 +67,24 @@ protocol MtpDevice: AnyObject {
     @discardableResult func close() -> Bool
     func deviceName() -> String?
     func serialNumber() -> String?
-    /// Cheap round-trip that throws `.disconnected` if the session is dead.
+    var storages: [MtpStorage] { get }
+    /// Refresh the storage list and throw `.disconnected` if the session is dead.
     func ping() throws
     /// Collect device events received since the last call, without blocking,
     /// and keep listening for more.
     func pollEvents() -> [DeviceEvent]
 
-    func list(parent: UInt32) throws -> [MtpEntry]
+    // Object handles are session-wide. Listing and choosing a destination
+    // also require a storage ID, particularly for the shared root sentinel.
+    func list(storageID: UInt32, parent: UInt32) throws -> [MtpEntry]
     /// Metadata for one object, or nil if it doesn't exist.
     func metadata(id: UInt32) throws -> MtpEntry?
-    func download(id: UInt32, toFileDescriptor fd: Int32, progress: TransferProgress?) throws
-    func upload(fromFileDescriptor fd: Int32, parent: UInt32, name: String, size: UInt64,
+    func download(_ entry: MtpEntry, toFileDescriptor fd: Int32, progress: TransferProgress?) throws
+    func upload(fromFileDescriptor fd: Int32, storageID: UInt32, parent: UInt32, name: String, size: UInt64,
                 progress: TransferProgress?) throws -> UInt32
-    func createFolder(name: String, parent: UInt32) throws -> UInt32
+    func createFolder(name: String, storageID: UInt32, parent: UInt32) throws -> UInt32
     /// Delete one object (a folder is expected to be empty).
     func delete(id: UInt32) throws
     func rename(id: UInt32, to newName: String) throws
-    func move(id: UInt32, toParent parent: UInt32) throws
+    func move(id: UInt32, storageID: UInt32, toParent parent: UInt32) throws
 }

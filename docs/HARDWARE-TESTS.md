@@ -21,7 +21,7 @@ log stream --predicate 'subsystem == "no.synth.mtpmount"' --level debug
 ## Changes made on the device
 - [ ] Phone connected and a folder open in Finder: take a photo → it appears in `DCIM/Camera` within a few seconds, without replugging
 - [ ] Delete a file on the phone → it disappears from Finder
-- [ ] Insert/remove an SD card (if the device has one) → Finder re-enumerates
+- [ ] Insert or remove an SD card while connected. Check that the card's location appears or disappears and internal storage remains accessible
 - [ ] Devices that send no MTP events: still work; changes show after a reconnect (log says "device events unavailable")
 
 ## Transfers
@@ -44,7 +44,9 @@ log stream --predicate 'subsystem == "no.synth.mtpmount"' --level debug
 - [ ] Rename/delete a file after it was changed on the device in another tool: the change is refused/re-synced, not applied to the wrong object
 
 ## Devices
-- [ ] A device with an SD card (second storage): a warning is logged and the first storage works
+- [ ] Connect with internal storage and an SD card. Open both locations with **Show in Finder** and confirm their contents match the device
+- [ ] Create a folder with the same name on both areas. Copy a file between them, then rename and delete one copy. Confirm the other copy stays intact
+- [ ] Add and remove files on the device in each area. Check that only the matching location changes, then unplug and confirm both locations disappear
 - [ ] Two MTP devices attached (e.g. phone + GPS): each appears as its own Finder location, named after the device, and both work at the same time
 - [ ] Unplug one of them: its location disappears, the other keeps working; replug brings it back with current contents
 - [ ] A device unplugged while the app is closed leaves no stale location behind on the next launch
